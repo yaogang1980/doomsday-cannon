@@ -20,11 +20,21 @@
 <body>
 <div id="wrap"><canvas id="game"></canvas></div>
 <script>
-/* 末日开炮 · 核心（自包含：状态、玩法、绘制、输入、存档接口） */
+/* 末日开炮 v2 · 数字门肉鸽（自包含：状态、玩法、绘制、输入、存档接口）
+   结构参照《向末日开炮》：数字门跑图射击 + 可击碎英雄桶 + 经验升级三选一 + 关底 BOSS + 秩序塔庇护所 */
 (function (global) {
   'use strict';
 
   var FIRE = global.FIRE = {};
+
+  var RES_NAME = { food: '罐头', wood: '木材', iron: '铸铁', power: '电力' };
+
+  var BLD = [
+    { id: 'gun', name: '军械所', desc: '炮弹伤害 +15%', res: 'iron', base: 6 },
+    { id: 'load', name: '弹药线', desc: '自动射速 +10%', res: 'power', base: 6 },
+    { id: 'troop', name: '兵营', desc: '开局兵力 +5', res: 'food', base: 5 },
+    { id: 'wall', name: '城墙', desc: '撞击减员 -8%', res: 'wood', base: 5 }
+  ];
 
   var S = {
     ctx: null, canvas: null,
@@ -32,25 +42,23 @@
     mode: 'menu', t: 0,
     auto: false, autoT: 0,
     shake: 0, invul: 0,
-    stage: 1, travel: 0, goal: 900, speed: 34, px: 0.72,
+    stage: 1, travel: 0, goal: 900, speed: 34, px: 0.72, py: 700,
     soldiers: 24, kills: 0,
-    fireBonus: 0, rateBonus: 0, extraShell: 0, blastR: 30, dmgMult: 1,
-    gates: [], zombies: [], shells: [], fx: [], texts: [],
-    cards: [], cardPicked: false,
-    fireCd: 0, spawnCd: 0, bossDone: false,
+    exp: 0, level: 1, expNeed: 46,
+    combo: 0, comboT: 0,
+    fireBonus: 0, rateBonus: 0, extraShell: 0, blastR: 30, dmgMult: 1, slow: 0, chain: 0,
+    vehT: 0,
+    gates: [], zombies: [], barrels: [], shells: [], fx: [], texts: [],
+    boss: null, bossSpawned: false,
+    cards: [], cardPickT: 0,
+    fireCd: 0, spawnCd: 0,
     playerX: 187, targetX: 187,
-    save: { parts: 0, best: 1, up: { atk: 0, rate: 0, troop: 0, line: 0 } },
-    ac: null, earned: 0, newBest: false,
-    milestone: 0,
+    aim: null,
+    save: null,
+    earned: null, newBest: false,
+    waves: 0,
     ui: {}
   };
-
-  var UP = [
-    { id: 'atk', name: '火炮膛压', desc: '炮弹伤害 +15%', base: 2 },
-    { id: 'rate', name: '自动装填', desc: '射速 +12%', base: 2 },
-    { id: 'troop', name: '预备兵员', desc: '开局兵力 +6', base: 2 },
-    { id: 'line', name: '阵线工事', desc: '撞击减员 -10%', base: 3 }
-  ];
 
   /* ---------------- 基础工具 ---------------- */
   function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
@@ -84,7 +92,7 @@
   function beep(freq, dur, vol, type) {
     try {
       var AC = global.AudioContext || global.webkitAudioContext;
-      if (!AC) return;
+      if (!AC || S.muted) return;
       if (!S.ac) S.ac = new AC();
       var o = S.ac.createOscillator(), g = S.ac.createGain();
       o.type = type || 'square';
@@ -98,6 +106,34 @@
   }
 
   /* ---------------- 存档 ---------------- */
+  function freshSave() {
+    return {
+      tower: 1,
+      bld: { gun: 0, load: 0, troop: 0, wall: 0 },
+      res: { food: 8, wood: 8, iron: 8, power: 8 },
+      hope: 100,
+      best: 1
+    };
+  }
+  function normalize(s) {
+    var d = freshSave();
+    if (!s || typeof s !== 'object') return d;
+    d.tower = Math.max(1, s.tower || 1);
+    d.best = Math.max(1, s.best || 1);
+    d.hope = clamp(typeof s.hope === 'number' ? s.hope : 100, 20, 100);
+    ['food', 'wood', 'iron', 'power'].forEach(function (k) {
+      if (s.res && typeof s.res[k] === 'number') d.res[k] = s.res[k];
+      else if (typeof s.parts === 'number') d.res[k] = 2 + Math.floor(s.parts / 2);
+    });
+    if (s.bld) ['gun', 'load', 'troop', 'wall'].forEach(function (k) {
+      d.bld[k] = Math.max(0, s.bld[k] || 0);
+    });
+    else if (s.up) {
+      d.bld.gun = s.up.atk || 0; d.bld.load = s.up.rate || 0;
+      d.bld.troop = s.up.troop || 0; d.bld.wall = s.up.line || 0;
+    }
+    return d;
+  }
   function loadSave() {
     if (S.opts && S.opts.getSave) {
       try {
@@ -109,32 +145,65 @@
     return null;
   }
   function persist() {
-    var data = JSON.stringify(S.save);
-    if (S.opts && S.opts.setSave) { try { S.opts.setSave(data); } catch (e) { } }
+    if (S.opts && S.opts.setSave) { try { S.opts.setSave(JSON.stringify(S.save)); } catch (e) { } }
+  }
+  function hopeMul() { return 0.6 + S.save.hope / 250; }      /* 0.68 ~ 1.0 */
+  function capOf(id) { return S.save.tower + (id === 'wall' ? 1 : 0); }
+  function costOf(id) {
+    var b = null;
+    for (var i = 0; i < BLD.length; i++) if (BLD[i].id === id) b = BLD[i];
+    if (!b) return { res: 'iron', n: 999 };
+    return { res: b.res, n: b.base + S.save.bld[id] * 3 };
+  }
+  function towerCost() {
+    var lv = S.save.tower;
+    return { food: 4 + lv * 2, wood: 4 + lv * 2, iron: 3 + lv * 2, power: 3 + lv * 2 };
   }
 
   /* ---------------- 关卡生成 ---------------- */
+  var GATE_POOL = [
+    [{ kind: 'add', val: 8 }, { kind: 'add', val: 16 }],
+    [{ kind: 'add', val: 18 }, { kind: 'add', val: -6 }],
+    [{ kind: 'mult', val: 1.6 }, { kind: 'add', val: 10 }],
+    [{ kind: 'atk', val: 0.25 }, { kind: 'add', val: 14 }],
+    [{ kind: 'mult', val: 1.8 }, { kind: 'add', val: -12 }],
+    [{ kind: 'atk', val: 0.4 }, { kind: 'add', val: 6 }],
+    [{ kind: 'veh', val: 8 }, { kind: 'add', val: 12 }],
+    [{ kind: 'slow', val: 0.3 }, { kind: 'mult', val: 1.2 }],
+    [{ kind: 'chain', val: 1 }, { kind: 'add', val: 20 }]
+  ];
+
   function gatePair(d) {
-    var pick = Math.floor(rnd(0, 6));
-    var pairs = [
-      [{ kind: 'add', val: 8 }, { kind: 'add', val: 16 }],
-      [{ kind: 'add', val: 18 }, { kind: 'add', val: -6 }],
-      [{ kind: 'mult', val: 1.6 }, { kind: 'add', val: 10 }],
-      [{ kind: 'atk', val: 0.25 }, { kind: 'add', val: 14 }],
-      [{ kind: 'mult', val: 1.8 }, { kind: 'add', val: -12 }],
-      [{ kind: 'add', val: 6 }, { kind: 'atk', val: 0.4 }]
-    ];
-    return { d: d, opts: pairs[pick], used: false, flash: 0 };
+    var pick = Math.floor(rnd(0, GATE_POOL.length));
+    var moving = Math.random() < 0.3;
+    return {
+      d: d, opts: GATE_POOL[pick], used: false, flash: 0,
+      slide: moving ? rnd(0.55, 0.95) : 0, phase: rnd(0, 6.28), pick: -1
+    };
   }
 
   function textOf(opt) {
     if (opt.kind === 'add') return (opt.val > 0 ? '+' : '') + opt.val;
     if (opt.kind === 'mult') return '×' + opt.val;
+    if (opt.kind === 'veh') return '机枪车';
+    if (opt.kind === 'slow') return '冰冻+' + Math.round(opt.val * 100) + '%';
+    if (opt.kind === 'chain') return '电磁链';
     return '火力+' + Math.round(opt.val * 100) + '%';
+  }
+  function subOf(opt) {
+    if (opt.kind === 'add') return '兵力';
+    if (opt.kind === 'mult') return '倍增';
+    if (opt.kind === 'atk') return '火力';
+    if (opt.kind === 'veh') return opt.val + ' 秒';
+    if (opt.kind === 'slow') return '减速';
+    return '溅射';
   }
   function colorOf(opt) {
     if (opt.kind === 'atk') return '#ffce5c';
     if (opt.kind === 'mult') return '#5ad2ff';
+    if (opt.kind === 'veh') return '#ffb545';
+    if (opt.kind === 'slow') return '#8fdcff';
+    if (opt.kind === 'chain') return '#c08cff';
     return opt.val >= 0 ? '#7cffb2' : '#ff6f8c';
   }
 
@@ -144,52 +213,57 @@
     S.goal = 900 + (stage - 1) * 140;
     S.speed = 34;
     S.px = clamp((S.H - 210) / 900, 0.5, 0.95);
-    S.soldiers = 24 + S.save.up.troop * 6;
+    S.py = S.H - 104;
+    S.soldiers = 24 + S.save.bld.troop * 5;
     S.kills = 0;
-    S.fireBonus = 0;
-    S.rateBonus = 0;
-    S.extraShell = 0;
-    S.blastR = 30;
-    S.dmgMult = 1;
-    S.gates = [];
-    S.zombies = [];
-    S.shells = [];
-    S.fx = [];
-    S.texts = [];
-    S.cards = [];
-    S.cardPicked = false;
-    S.fireCd = 0.2;
-    S.spawnCd = 0.4;
-    S.bossDone = false;
-    S.invul = 0;
-    S.shake = 0;
-    S.milestone = 0;
-    S.waves = 0;
-    S.earned = 0;
-    S.newBest = false;
-    S.playerX = S.W / 2;
-    S.targetX = S.W / 2;
-    var d = 120, i;
+    S.exp = 0; S.level = 1; S.expNeed = 62;
+    S.combo = 0; S.comboT = 0;
+    S.fireBonus = 0; S.rateBonus = 0; S.extraShell = 0;
+    S.blastR = 30; S.dmgMult = 1; S.slow = 0; S.chain = 0; S.vehT = 0;
+    S.gates = []; S.zombies = []; S.barrels = []; S.shells = [];
+    S.fx = []; S.texts = []; S.cards = [];
+    S.fireCd = 0.2; S.spawnCd = 0.4;
+    S.boss = null; S.bossSpawned = false;
+    S.invul = 0; S.shake = 0; S.waves = 0;
+    S.earned = null; S.newBest = false;
+    S.aim = null;
+    S.playerX = S.W / 2; S.targetX = S.W / 2;
+    var d = 130, i;
     for (i = 0; i < 5; i++) {
       S.gates.push(gatePair(d));
-      d += 172 + rnd(-8, 8);
+      d += 168 + rnd(-10, 10);
+    }
+    /* 两个可击碎的英雄桶，挂在门排附近 */
+    for (i = 0; i < 2; i++) {
+      spawnBarrel(S.gates[1 + i * 2].d + 84);
     }
     S.mode = 'play';
+  }
+
+  function spawnBarrel(d) {
+    var heroes = [
+      { name: '火箭兵', color: '#ff7a59', buff: 'fire' },
+      { name: '冰霜兵', color: '#66c8ff', buff: 'slow' },
+      { name: '电磁兵', color: '#b98cff', buff: 'chain' }
+    ];
+    var h = heroes[Math.floor(rnd(0, 3))];
+    var hp = 46 + S.travel * 0.09;
+    S.barrels.push({
+      d: d, x: S.W / 2, y: 0, hp: hp, maxHp: hp, r: 18, hero: h, sway: rnd(0, 6.28)
+    });
   }
 
   function fire() {
     var z = nearestAhead();
     var n = 1 + S.extraShell + Math.min(4, Math.floor(S.soldiers / 45));
     var aim;
-    if (z) {
-      var dx = z.x - S.playerX, dy = z.y - S.py;
-      aim = Math.atan2(dy, dx);
-      if (aim < -Math.PI) aim += Math.PI * 2;
-    } else aim = -Math.PI / 2;
-    var baseDmg = 7 * (1 + S.fireBonus + S.save.up.atk * 0.15) * S.dmgMult;
+    if (S.aim) aim = Math.atan2(S.aim.y - (S.py - 18), S.aim.x - S.playerX);
+    else if (z) aim = Math.atan2(z.y - S.py, z.x - S.playerX);
+    else aim = -Math.PI / 2;
+    var baseDmg = 7 * (1 + S.fireBonus + S.save.bld.gun * 0.15) * S.dmgMult;
     for (var i = 0; i < n; i++) {
       var off = (i - (n - 1) / 2) * 0.13;
-      var sp = 560;
+      var sp = S.vehT > 0 ? 680 : 560;
       S.shells.push({
         x: S.playerX + (i - (n - 1) / 2) * 6,
         y: S.py - 18,
@@ -208,24 +282,31 @@
       var z = S.zombies[i];
       var gap = z.d - S.travel;
       if (gap < -6) continue;
-      var dy = z.y - S.py;
-      if (dy > -4) continue;
+      if (z.y - S.py > -4) continue;
       var dd = gap - Math.abs(z.x - S.playerX) * 0.06;
       if (dd < bd) { bd = dd; best = z; }
     }
+    /* 英雄桶优先打，破了才给技能 */
+    var bb = null, bg = 300;
+    for (var bi = 0; bi < S.barrels.length; bi++) {
+      var br = S.barrels[bi];
+      var bgap = br.d - S.travel;
+      if (bgap < 0 || bgap > bg) continue;
+      bg = bgap; bb = br;
+    }
+    if (bb) return bb;
+    if (!best && S.boss) best = S.boss;
     return best;
   }
 
-  function spawnZombie(extra) {
+  function spawnZombie(big) {
     var dist = S.travel + S.py / S.px + 24;
     var hpBase = 26 + S.travel * 0.085 + (S.stage - 1) * 20;
-    var hp = hpBase * (extra ? 2.6 : 1);
-    var creep = (extra ? 4 : rnd(7, 13) + (S.stage - 1)) ;
+    var hp = hpBase * (big ? 2.6 : 1);
     S.zombies.push({
       d: dist, x: rnd(34, S.W - 34), y: 0,
-      hp: hp, maxHp: hp,
-      r: extra ? 31 : rnd(16, 20),
-      creep: creep, big: !!extra, sway: rnd(0, 6.28)
+      hp: hp, maxHp: hp, r: big ? 31 : rnd(16, 20),
+      creep: big ? 4 : rnd(7, 13) + (S.stage - 1), big: !!big, sway: rnd(0, 6.28)
     });
   }
 
@@ -237,8 +318,18 @@
       z.x = rnd(30, S.W - 30);
       z.hp = z.maxHp = z.maxHp * 0.85;
     }
-    addText('尸潮来袭', S.W / 2, 158, '#ff6f8c', 18);
+    addText('尸潮来袭', S.W / 2, 152, '#ff6f8c', 18);
     beep(200, 0.2, 0.06, 'sawtooth');
+  }
+
+  function spawnBoss() {
+    var hp = 470 + S.stage * 140;
+    S.boss = {
+      d: S.travel + (S.py * 0.46) / S.px + 20, x: S.W / 2, y: 0,
+      hp: hp, maxHp: hp, r: 44, creep: 3.2, sway: 0, hurt: 0
+    };
+    addText('末日暴君', S.W / 2, 150, '#ff5d7a', 20);
+    beep(90, 0.35, 0.08, 'sawtooth');
   }
 
   function addFx(x, y, r, color, life) {
@@ -248,8 +339,15 @@
     S.texts.push({ str: str, x: x, y: y, color: color, size: size || 14, life: 0.9, max: 0.9 });
   }
 
+  function gateCenter(g, k) {
+    var base = k === 0 ? S.W * 0.25 : S.W * 0.75;
+    if (!g.slide) return base;
+    return clamp(base + Math.sin(S.t * g.slide + g.phase) * S.W * 0.09, S.W * 0.17, S.W * 0.83);
+  }
+
   function applyGate(g) {
-    var idx = S.playerX < S.W / 2 ? 0 : 1;
+    var cL = gateCenter(g, 0), cR = gateCenter(g, 1);
+    var idx = Math.abs(S.playerX - cL) <= Math.abs(S.playerX - cR) ? 0 : 1;
     var opt = g.opts[idx];
     g.used = true;
     g.flash = 0.5;
@@ -260,71 +358,170 @@
     } else if (opt.kind === 'mult') {
       S.soldiers = Math.max(1, Math.ceil(S.soldiers * opt.val));
       addText(textOf(opt), S.playerX, S.py - 40, colorOf(opt), 20);
-    } else {
+    } else if (opt.kind === 'atk') {
       S.fireBonus += opt.val;
       addText(textOf(opt), S.playerX, S.py - 40, colorOf(opt), 18);
+    } else if (opt.kind === 'veh') {
+      S.vehT = Math.max(S.vehT, opt.val);
+      addText('机枪车支援', S.playerX, S.py - 40, colorOf(opt), 18);
+    } else if (opt.kind === 'slow') {
+      S.slow += opt.val;
+      addText(textOf(opt), S.playerX, S.py - 40, colorOf(opt), 16);
+    } else {
+      S.chain += opt.val;
+      addText('电磁链 +1', S.playerX, S.py - 40, colorOf(opt), 16);
     }
-    beep(opt.val > 0 || opt.kind === 'atk' ? 520 : 220, 0.1, 0.06, 'triangle');
+    beep(opt.val > 0 || opt.kind !== 'add' ? 520 : 220, 0.1, 0.06, 'triangle');
     if (S.soldiers <= 0) endRun(false);
   }
 
-  function explode(x, y, dmg) {
+  function explode(x, y, dmg, depth) {
     var R = S.blastR;
     addFx(x, y, R, '#ffb347', 0.24);
     addFx(x, y, R * 0.5, '#fff3c4', 0.16);
+    var hitCount = 0;
     for (var i = 0; i < S.zombies.length; i++) {
       var z = S.zombies[i];
       var dx = z.x - x, dy = z.y - y;
       var dist = Math.sqrt(dx * dx + dy * dy);
       if (dist > R + z.r) continue;
       var factor = dist < 14 ? 1 : (dist < R * 0.62 ? 0.75 : 0.45);
-      hitZombie(z, dmg * factor, i);
+      hitZombie(i, dmg * factor);
       i--;
+      hitCount++;
+    }
+    for (var b = 0; b < S.barrels.length; b++) {
+      var br = S.barrels[b];
+      if (Math.abs(br.y - y) > R + br.r || Math.abs(br.x - x) > R + br.r) continue;
+      hurtBarrel(b, dmg * 0.8);
+      hitCount++;
+      b--;
+    }
+    if (S.boss && Math.abs(S.boss.y - y) < R + S.boss.r && Math.abs(S.boss.x - x) < R + S.boss.r) {
+      hitBoss(dmg);
+      hitCount++;
+    }
+    /* 电磁链：跳向最近的另一个目标 */
+    if (S.chain > 0 && hitCount > 0 && (depth || 0) < S.chain && S.zombies.length) {
+      var t = null, bd = 1e9;
+      for (var k = 0; k < S.zombies.length; k++) {
+        var zz = S.zombies[k];
+        var dd = (zz.x - x) * (zz.x - x) + (zz.y - y) * (zz.y - y);
+        if (dd < bd && dd > 40) { bd = dd; t = zz; }
+      }
+      if (t) {
+        S.shells.push({ x: t.x, y: t.y, vx: 0, vy: 0, dmg: dmg * 0.6, chainFx: 0.2 });
+      }
     }
   }
 
-  function hitZombie(z, dmg, idx) {
-    z.hp -= dmg;
+  function hitZombie(idx, dmg) {
+    var z = S.zombies[idx];
+    z.hp -= dmg * (1 + S.combo * 0.06);
     if (z.hp <= 0) {
       S.kills++;
       S.zombies.splice(idx, 1);
       addFx(z.x, z.y, z.big ? 34 : 16, '#9bff8a', 0.3);
       beep(z.big ? 120 : 300, 0.08, 0.05, 'sawtooth');
-      if (!z.big && S.kills % 5 === 0) {
-        S.soldiers += 1;
-        addText('+1 兵', z.x, z.y - 10, '#7cffb2', 12);
-      }
+      bumpCombo();
+      gainExp(z.big ? 9 : 1.4);
       if (z.big) {
         S.soldiers += 12;
         addText('+12 兵', z.x, z.y - 20, '#7cffb2', 18);
         S.shake = 0.25;
+      } else if (S.kills % 5 === 0) {
+        S.soldiers += 1;
+        addText('+1 兵', z.x, z.y - 10, '#7cffb2', 12);
       }
+    }
+  }
+
+  function hurtBarrel(i, dmg) {
+    var br = S.barrels[i];
+    if (br.dead) return;
+    br.hp -= dmg;
+    if (br.hp <= 0) {
+      br.dead = true;
+      S.barrels.splice(i, 1);
+      addFx(br.x, br.y, 34, br.hero.color, 0.35);
+      beep(700, 0.14, 0.07, 'triangle');
+      if (br.hero.buff === 'fire') { S.fireBonus += 0.3; addText('火力 +30%', br.x, br.y - 16, '#ff7a59', 16); }
+      else if (br.hero.buff === 'slow') { S.slow += 0.35; addText('冰冻 +35%', br.x, br.y - 16, '#66c8ff', 16); }
+      else { S.chain += 1; addText('电磁链 +1', br.x, br.y - 16, '#b98cff', 16); }
+      S.soldiers += 8;
+      gainExp(16);
+    }
+  }
+
+  function hitBoss(dmg) {
+    var b = S.boss;
+    if (!b || b.dead) return;
+    b.hp -= dmg * (1 + S.combo * 0.06);
+    b.hurt = 0.12;
+    if (b.hp <= 0) {
+      b.dead = true;
+      S.boss = null;
+      addFx(b.x, b.y, 90, '#ffce5c', 0.5);
+      addFx(b.x, b.y, 50, '#ff6f8c', 0.4);
+      addText('暴君已击杀', S.W / 2, 180, '#ffd166', 20);
+      beep(520, 0.3, 0.08, 'triangle');
+      S.shake = 0.4;
+      S.kills += 1;
+      gainExp(40);
+      if (S.travel >= S.goal) endRun(true);
+    }
+  }
+
+  function bumpCombo() {
+    S.combo = clamp(S.combo + 1, 0, 40);
+    S.comboT = 1.6;
+  }
+
+  function gainExp(n) {
+    S.exp += n;
+    while (S.exp >= S.expNeed && S.mode === 'play') {
+      S.exp -= S.expNeed;
+      S.level++;
+      S.expNeed = Math.round(40 + S.level * 22);
+      openCards();
+      break;
     }
   }
 
   function endRun(win) {
     if (S.mode !== 'play') return;
+    var hopeMulV = hopeMul();
     if (win) {
       S.mode = 'win';
-      S.earned = 3 + Math.floor(S.stage / 2) + Math.floor(S.kills / 25);
-      S.save.parts += S.earned;
-      if (S.stage + 1 > S.save.best) { S.save.best = S.stage + 1; S.newBest = true; }
+      var st = S.stage;
+      S.earned = {
+        food: Math.round((5 + st * 2) * hopeMulV),
+        wood: Math.round((4 + st * 2) * hopeMulV),
+        iron: Math.round((3 + st * 2) * hopeMulV),
+        power: Math.round((3 + st * 2) * hopeMulV)
+      };
+      ['food', 'wood', 'iron', 'power'].forEach(function (k) { S.save.res[k] += S.earned[k]; });
+      S.save.hope = clamp(S.save.hope + 8, 20, 100);
+      if (st + 1 > S.save.best) { S.save.best = st + 1; S.newBest = true; }
       beep(660, 0.18, 0.07, 'triangle');
     } else {
       S.mode = 'lose';
+      S.save.hope = clamp(S.save.hope - 6, 20, 100);
       beep(140, 0.3, 0.08, 'sawtooth');
     }
     persist();
   }
 
-  /* ---------------- 升级卡 ---------------- */
+  /* ---------------- 升级卡（击杀累计经验触发） ---------------- */
   var CARD_POOL = [
     { id: 'atk', name: '重炮改装', desc: '炮弹伤害 +35%', apply: function () { S.fireBonus += 0.35; } },
     { id: 'rate', name: '弹链加速', desc: '自动射速 +25%', apply: function () { S.rateBonus += 0.25; } },
     { id: 'multi', name: '多管齐射', desc: '每轮 +1 发炮弹', apply: function () { S.extraShell += 1; } },
     { id: 'troop', name: '紧急征召', desc: '立刻补充 40 兵力', apply: function () { S.soldiers += 40; } },
     { id: 'blast', name: '燃烧弹', desc: '爆炸范围 +40%', apply: function () { S.blastR *= 1.4; } },
-    { id: 'dmg', name: '穿甲弹芯', desc: '爆炸伤害 +50%', apply: function () { S.dmgMult *= 1.5; } }
+    { id: 'dmg', name: '穿甲弹芯', desc: '爆炸伤害 +50%', apply: function () { S.dmgMult *= 1.5; } },
+    { id: 'slow', name: '冰冻弹头', desc: '命中减速 +30%', apply: function () { S.slow += 0.3; } },
+    { id: 'chain', name: '电磁溅射', desc: '炮弹连锁 +1 跳', apply: function () { S.chain += 1; } }
   ];
 
   function openCards() {
@@ -337,6 +534,8 @@
     }
     S.cards = out;
     S.mode = 'choose';
+    S.cardPickT = 0;
+    beep(620, 0.12, 0.06, 'triangle');
   }
 
   function pickCard(i) {
@@ -345,6 +544,7 @@
     beep(600, 0.12, 0.06, 'triangle');
     S.cards = [];
     S.mode = 'play';
+    S.cardPickT = 0.35;
   }
 
   /* ---------------- 更新 ---------------- */
@@ -358,13 +558,18 @@
     S.t += dt;
     if (S.shake > 0) S.shake = Math.max(0, S.shake - dt);
     if (S.mode === 'choose') return;
+    if (S.cardPickT > 0) S.cardPickT -= dt;
     if (S.invul > 0) S.invul -= dt;
-
-    S.travel += S.speed * dt;
-    S.py = S.H - 104;
+    if (S.vehT > 0) S.vehT -= dt;
+    if (S.comboT > 0) { S.comboT -= dt; if (S.comboT <= 0) S.combo = 0; }
 
     var i, g, z;
-    /* 门 */
+    /* 推进（BOSS 未死时卡在终点） */
+    if (S.travel < S.goal || S.boss) S.travel += S.speed * dt;
+    if (S.travel > S.goal) S.travel = S.goal;
+    S.py = S.H - 104;
+
+    /* 数字门 */
     for (i = 0; i < S.gates.length; i++) {
       g = S.gates[i];
       if (g.flash > 0) g.flash -= dt;
@@ -375,60 +580,92 @@
     S.spawnCd -= dt;
     if (S.spawnCd <= 0) {
       spawnZombie(false);
-      S.spawnCd = clamp(0.78 - S.stage * 0.07 - S.travel / 4200, 0.28, 0.78) * rnd(0.8, 1.2);
+      S.spawnCd = clamp(0.78 - S.stage * 0.07 - S.travel / 4200, 0.28, 0.78) * rnd(0.8, 1.2) * (S.boss ? 1.25 : 1);
     }
-    if (!S.bossDone && S.travel > S.goal - 170) {
-      S.bossDone = true;
-      spawnZombie(true);
-      addText('精英感染者', S.W / 2, 140, '#ff6f8c', 16);
-    }
-
-    /* 里程碑：三选一 */
     var pct = S.travel / S.goal;
-    if (S.waves === 0 && pct >= 0.42) { S.waves = 1; spawnWave(9); }
-    else if (S.waves === 1 && pct >= 0.74) { S.waves = 2; spawnWave(12); }
-    if (S.milestone === 0 && pct >= 0.34) { S.milestone = 1; openCards(); }
-    else if (S.milestone === 1 && pct >= 0.66) { S.milestone = 2; openCards(); }
-    if (S.mode !== 'play') return;
+    if (!S.bossSpawned && pct >= 0.86) { S.bossSpawned = true; spawnBoss(); }
+    if (S.waves === 0 && pct >= 0.40) { S.waves = 1; spawnWave(9); }
+    else if (S.waves === 1 && pct >= 0.72) { S.waves = 2; spawnWave(12); }
 
-    /* 僵尸 */
+    /* 丧尸 */
     for (i = 0; i < S.zombies.length; i++) {
       z = S.zombies[i];
-      z.d -= z.creep * dt;
+      var slowK = 1 - clamp(S.slow, 0, 0.7);
+      z.d -= z.creep * dt * slowK;
       z.sway += dt * 2.2;
       z.x += Math.sin(z.sway) * 8 * dt;
       z.x = clamp(z.x, 22, S.W - 22);
       z.y = S.py - (z.d - S.travel) * S.px;
-      if (z.y > S.py - 4) {
-        if (S.invul <= 0) {
-          var base = z.big ? Math.max(30, S.soldiers * 0.12) : Math.max(10, S.soldiers * 0.05);
-          var dmg = Math.round(base * (1 - S.save.up.line * 0.1));
-          S.soldiers -= Math.max(2, dmg);
-          S.invul = 0.7;
-          S.shake = 0.28;
-          addText('-' + Math.max(2, dmg), S.playerX, S.py - 26, '#ff6f8c', 16);
-          beep(120, 0.12, 0.06, 'square');
-          S.zombies.splice(i, 1);
-          i--;
-          if (S.soldiers <= 0) { endRun(false); return; }
-        }
+      if (z.y > S.py - 4 && S.invul <= 0 && S.vehT <= 0) {
+        var base = z.big ? Math.max(30, S.soldiers * 0.12) : Math.max(10, S.soldiers * 0.05);
+        var dmg = Math.round(base * (1 - S.save.bld.wall * 0.08));
+        S.soldiers -= Math.max(2, dmg);
+        S.invul = 0.7;
+        S.shake = 0.28;
+        S.combo = 0;
+        addText('-' + Math.max(2, dmg), S.playerX, S.py - 26, '#ff6f8c', 16);
+        beep(120, 0.12, 0.06, 'square');
+        S.zombies.splice(i, 1);
+        i--;
+        if (S.soldiers <= 0) { endRun(false); return; }
+      }
+    }
+
+    /* 英雄桶推进 */
+    for (i = 0; i < S.barrels.length; i++) {
+      var br = S.barrels[i];
+      br.y = S.py - (br.d - S.travel) * S.px;
+      if (br.y > S.H + 40) { S.barrels.splice(i, 1); i--; }
+    }
+
+    /* BOSS 推进 */
+    if (S.boss) {
+      var b = S.boss;
+      b.sway += dt * 1.4;
+      b.d -= b.creep * dt;
+      b.x = S.W / 2 + Math.sin(b.sway) * S.W * 0.22;
+      b.y = S.py - (b.d - S.travel) * S.px;
+      if (b.hurt > 0) b.hurt -= dt;
+      if (b.y > S.py - 20 && S.invul <= 0 && S.vehT <= 0) {
+        var bdmg = Math.max(25, Math.round(S.soldiers * 0.16));
+        S.soldiers -= bdmg;
+        S.invul = 1.1;
+        S.shake = 0.45;
+        addText('-' + bdmg, S.playerX, S.py - 30, '#ff5d7a', 20);
+        beep(90, 0.25, 0.09, 'sawtooth');
+        if (S.soldiers <= 0) { endRun(false); return; }
       }
     }
 
     /* 炮弹 */
     for (i = 0; i < S.shells.length; i++) {
-      var b = S.shells[i];
-      b.x += b.vx * dt;
-      b.y += b.vy * dt;
-      if (b.y < -30 || b.x < -30 || b.x > S.W + 30) { S.shells.splice(i, 1); i--; continue; }
-      var hit = -1;
+      var sh = S.shells[i];
+      if (sh.chainFx != null) {
+        sh.chainFx -= dt;
+        if (sh.chainFx <= 0) { explode(sh.x, sh.y, sh.dmg, 1); S.shells.splice(i, 1); i--; }
+        continue;
+      }
+      sh.x += sh.vx * dt;
+      sh.y += sh.vy * dt;
+      if (sh.y < -30 || sh.x < -30 || sh.x > S.W + 30) { S.shells.splice(i, 1); i--; continue; }
+      var hit = false;
       for (var j = 0; j < S.zombies.length; j++) {
         var t = S.zombies[j];
-        var dx = t.x - b.x, dy = t.y - b.y;
-        if (dx * dx + dy * dy < (t.r + 4) * (t.r + 4)) { hit = j; break; }
+        var dx = t.x - sh.x, dy = t.y - sh.y;
+        if (dx * dx + dy * dy < (t.r + 4) * (t.r + 4)) { hit = true; break; }
       }
-      if (hit >= 0) {
-        explode(b.x, b.y, b.dmg);
+      for (var bi = 0; bi < S.barrels.length; bi++) {
+        var bb = S.barrels[bi];
+        var bx2 = bb.x - sh.x, by2 = bb.y - sh.y;
+        if (bx2 * bx2 + by2 * by2 < (bb.r + 5) * (bb.r + 5)) { hit = true; break; }
+      }
+      if (S.boss) {
+        var ob = S.boss;
+        var ox = ob.x - sh.x, oy = ob.y - sh.y;
+        if (ox * ox + oy * oy < (ob.r + 6) * (ob.r + 6)) hit = true;
+      }
+      if (hit) {
+        explode(sh.x, sh.y, sh.dmg, 0);
         S.shells.splice(i, 1);
         i--;
       }
@@ -438,7 +675,9 @@
     S.fireCd -= dt;
     if (S.fireCd <= 0) {
       fire();
-      S.fireCd = 0.34 / (1 + S.rateBonus + S.save.up.rate * 0.12);
+      var comboRate = S.combo >= 5 ? 0.35 : (S.combo >= 2 ? 0.15 : 0);
+      var veh = S.vehT > 0 ? 1 : 0;
+      S.fireCd = 0.34 / (1 + S.rateBonus + S.save.bld.load * 0.10 + comboRate + veh);
     }
 
     /* 特效与飘字 */
@@ -455,13 +694,12 @@
     }
 
     /* 走位 */
-    var spd = 14;
-    S.playerX += (S.targetX - S.playerX) * clamp(spd * dt, 0, 1);
+    S.playerX += (S.targetX - S.playerX) * clamp(14 * dt, 0, 1);
     S.playerX = clamp(S.playerX, 26, S.W - 26);
 
     if (S.auto) autoPilot(dt);
 
-    if (S.travel >= S.goal) endRun(true);
+    if (S.travel >= S.goal && !S.boss) endRun(true);
   }
 
   function autoPilot(dt) {
@@ -472,25 +710,25 @@
     for (var i = 0; i < S.gates.length; i++) {
       var gg = S.gates[i];
       var gap = gg.d - S.travel;
-      if (gg.used || gap < 0 || gap > 130) continue;
+      if (gg.used || gap < 0 || gap > 120) continue;
       if (gap < best) { best = gap; g = gg; }
     }
     if (g) {
       var l = g.opts[0], r = g.opts[1];
       var pick = scoreOpt(r) >= scoreOpt(l) ? 1 : 0;
-      S.targetX = pick ? S.W * 0.75 : S.W * 0.25;
+      S.targetX = gateCenter(g, pick);
       return;
     }
     var z = nearestAhead();
-    if (z) {
-      S.targetX = clamp(S.playerX + (z.x > S.playerX ? -30 : 30), 26, S.W - 26);
-    } else {
-      S.targetX = S.W / 2;
-    }
+    if (z) S.targetX = clamp(S.playerX + (z.x > S.playerX ? -34 : 34), 26, S.W - 34);
+    else S.targetX = S.W / 2;
   }
   function scoreOpt(o) {
     if (o.kind === 'atk') return 1.0 + o.val;
     if (o.kind === 'mult') return o.val;
+    if (o.kind === 'veh') return 2.2;
+    if (o.kind === 'chain') return 1.6;
+    if (o.kind === 'slow') return 1.3;
     return o.val;
   }
 
@@ -503,9 +741,9 @@
     ctx.setTransform(S.scale, 0, 0, S.scale, 0, 0);
 
     var bg = ctx.createLinearGradient(0, 0, 0, S.H);
-    bg.addColorStop(0, '#060a14');
-    bg.addColorStop(0.45, '#0b1220');
-    bg.addColorStop(1, '#121a26');
+    bg.addColorStop(0, '#05080f');
+    bg.addColorStop(0.45, '#0a111c');
+    bg.addColorStop(1, '#131a26');
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, S.W, S.H);
 
@@ -514,10 +752,11 @@
 
     ctx.save();
     if (S.shake > 0) ctx.translate(rnd(-3, 3) * (S.shake / 0.28), rnd(-3, 3) * (S.shake / 0.28));
-
     drawRoad();
-    drawZombies();
     drawGates();
+    drawBarrels();
+    drawZombies();
+    drawBoss();
     drawShells();
     drawSquad();
     drawFx();
@@ -534,15 +773,13 @@
   function drawRoad() {
     var ctx = S.ctx;
     var py = S.py;
-    /* 路面 */
     var g = ctx.createLinearGradient(0, 0, 0, py + 60);
-    g.addColorStop(0, 'rgba(48,42,34,0)');
-    g.addColorStop(0.25, 'rgba(52,44,34,0.55)');
-    g.addColorStop(1, 'rgba(64,54,40,0.85)');
+    g.addColorStop(0, 'rgba(46,40,32,0)');
+    g.addColorStop(0.2, 'rgba(50,43,33,0.5)');
+    g.addColorStop(1, 'rgba(62,52,38,0.8)');
     ctx.fillStyle = g;
     ctx.fillRect(0, 0, S.W, py + 60);
 
-    /* 侧边碎石 */
     var off = (S.travel * 6) % 64;
     ctx.fillStyle = 'rgba(255,255,255,0.05)';
     for (var i = -1; i < 14; i++) {
@@ -550,13 +787,9 @@
       ctx.fillRect(10, y, 3, 16);
       ctx.fillRect(S.W - 13, y, 3, 16);
     }
-    /* 中线 */
     ctx.fillStyle = 'rgba(255,220,150,0.10)';
     var off2 = (S.travel * 10) % 90;
-    for (i = -1; i < 12; i++) {
-      ctx.fillRect(S.W / 2 - 1.5, i * 90 + off2, 3, 38);
-    }
-    /* 速度线 */
+    for (i = -1; i < 12; i++) ctx.fillRect(S.W / 2 - 1.5, i * 90 + off2, 3, 38);
     ctx.strokeStyle = 'rgba(190,225,255,0.12)';
     ctx.lineWidth = 1;
     for (i = 0; i < 9; i++) {
@@ -575,34 +808,78 @@
       var g = S.gates[i];
       var gap = (g.d - S.travel) * S.px;
       var y = S.py - gap;
-      if (y < -110 || y > S.H + 20) continue;
-      var alpha = g.used ? clamp(0.15 + g.flash, 0, 0.6) : 1;
+      if (y < -120 || y > S.H + 20) continue;
+      var alpha = g.used ? clamp(0.12 + g.flash, 0, 0.55) : 1;
       ctx.globalAlpha = alpha;
       for (var k = 0; k < 2; k++) {
         var opt = g.opts[k];
-        var cx = k === 0 ? S.W * 0.25 : S.W * 0.75;
-        var cw = S.W * 0.46, hh = 64;
+        var cx = gateCenter(g, k);
+        var cw = S.W * 0.44, hh = 62;
         var col = colorOf(opt);
-        ctx.fillStyle = 'rgba(255,255,255,0.05)';
+        var picked = g.used && g.pick === k;
+        ctx.fillStyle = picked ? 'rgba(255,255,255,0.12)' : 'rgba(255,255,255,0.05)';
         rr(cx - cw / 2, y - hh / 2, cw, hh, 10);
         ctx.fill();
         ctx.strokeStyle = col;
-        ctx.lineWidth = 1.6;
-        ctx.globalAlpha = alpha * 0.65;
+        ctx.lineWidth = picked ? 2.4 : 1.6;
+        ctx.globalAlpha = alpha * (picked ? 1 : 0.7);
         rr(cx - cw / 2, y - hh / 2, cw, hh, 10);
         ctx.stroke();
         ctx.globalAlpha = alpha;
-        /* 门柱 */
         ctx.fillStyle = col;
         ctx.globalAlpha = alpha * 0.5;
         ctx.fillRect(cx - cw / 2 - 3, y - hh / 2, 3, hh);
         ctx.fillRect(cx + cw / 2, y - hh / 2, 3, hh);
         ctx.globalAlpha = alpha;
-        label(textOf(opt), cx, y - 8, col, opt.kind === 'add' ? 26 : 19, 'center', '800');
-        label(opt.kind === 'add' ? '兵力' : (opt.kind === 'mult' ? '倍增' : '火力'),
-          cx, y + 22, 'rgba(230,240,255,0.55)', 10);
+        var fs = opt.kind === 'add' ? 25 : (opt.kind === 'veh' ? 17 : 18);
+        label(textOf(opt), cx, y - 7, col, fs, 'center', '800');
+        label(subOf(opt), cx, y + 21, 'rgba(230,240,255,0.55)', 10);
+        if (g.slide) label('◀ 移动门 ▶', cx, y - hh / 2 - 9, 'rgba(140,220,255,0.5)', 9);
       }
       ctx.globalAlpha = 1;
+    }
+  }
+
+  function drawBarrels() {
+    var ctx = S.ctx;
+    for (var i = 0; i < S.barrels.length; i++) {
+      var b = S.barrels[i];
+      if (b.y < -60) continue;
+      var r = b.r;
+      ctx.fillStyle = 'rgba(0,0,0,0.35)';
+      ctx.beginPath();
+      ctx.ellipse(b.x, b.y + r * 0.9, r * 0.7, r * 0.26, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#402f22';
+      rr(b.x - r * 0.72, b.y - r * 0.72, r * 1.44, r * 1.44, 5);
+      ctx.fill();
+      ctx.strokeStyle = b.hero.color;
+      ctx.lineWidth = 2;
+      rr(b.x - r * 0.72, b.y - r * 0.72, r * 1.44, r * 1.44, 5);
+      ctx.stroke();
+      /* 英雄头像 */
+      ctx.fillStyle = b.hero.color;
+      ctx.beginPath();
+      ctx.arc(b.x, b.y - 2, r * 0.42, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.85)';
+      ctx.beginPath();
+      ctx.arc(b.x - r * 0.13, b.y - r * 0.08, r * 0.08, 0, Math.PI * 2);
+      ctx.arc(b.x + r * 0.13, b.y - r * 0.08, r * 0.08, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(b.x, b.y + r * 0.06, r * 0.16, 0.15, Math.PI - 0.15);
+      ctx.stroke();
+      label('技能桶', b.x, b.y - r - 16, b.hero.color, 8);
+      if (b.hp < b.maxHp) {
+        var bw = r * 1.5;
+        ctx.fillStyle = 'rgba(0,0,0,0.5)';
+        ctx.fillRect(b.x - bw / 2, b.y - r - 8, bw, 3);
+        ctx.fillStyle = b.hero.color;
+        ctx.fillRect(b.x - bw / 2, b.y - r - 8, bw * clamp(b.hp / b.maxHp, 0, 1), 3);
+      }
     }
   }
 
@@ -614,16 +891,14 @@
       var r = z.r;
       var dark = z.big ? '#4a2f45' : '#1c3a26';
       var body = z.big ? '#a24f5e' : '#54c169';
-      var skin = z.big ? '#d98a8a' : '#9fd68b';
+      var skin = z.big ? '#d98a8a' : (S.slow > 0.2 ? '#a8d6ef' : '#9fd68b');
       ctx.fillStyle = 'rgba(0,0,0,0.35)';
       ctx.beginPath();
       ctx.ellipse(z.x, z.y + r * 1.15, r * 0.8, r * 0.3, 0, 0, Math.PI * 2);
       ctx.fill();
-      /* 身体 */
       ctx.fillStyle = dark;
       rr(z.x - r * 0.55, z.y - r * 0.35, r * 1.1, r * 1.5, r * 0.3);
       ctx.fill();
-      /* 手臂 */
       ctx.strokeStyle = body;
       ctx.lineWidth = z.big ? 6 : 3.4;
       var sway = Math.sin(z.sway) * 3;
@@ -633,18 +908,15 @@
       ctx.moveTo(z.x + r * 0.6, z.y - r * 0.1);
       ctx.lineTo(z.x + r * 0.95, z.y + r * 0.5 - sway);
       ctx.stroke();
-      /* 头 */
       ctx.fillStyle = skin;
       ctx.beginPath();
       ctx.arc(z.x, z.y - r * 0.62, r * 0.42, 0, Math.PI * 2);
       ctx.fill();
-      /* 眼 */
       ctx.fillStyle = '#ff4d3d';
       ctx.beginPath();
       ctx.arc(z.x - r * 0.16, z.y - r * 0.66, r * 0.07, 0, Math.PI * 2);
       ctx.arc(z.x + r * 0.16, z.y - r * 0.66, r * 0.07, 0, Math.PI * 2);
       ctx.fill();
-      /* 血条 */
       if (z.hp < z.maxHp) {
         var bw = r * 2;
         ctx.fillStyle = 'rgba(0,0,0,0.5)';
@@ -655,10 +927,50 @@
     }
   }
 
+  function drawBoss() {
+    var b = S.boss;
+    if (!b) return;
+    var ctx = S.ctx;
+    var r = b.r;
+    ctx.fillStyle = 'rgba(0,0,0,0.4)';
+    ctx.beginPath();
+    ctx.ellipse(b.x, b.y + r * 1.05, r * 0.9, r * 0.3, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = b.hurt > 0 ? '#ff9aa8' : '#6d2637';
+    rr(b.x - r * 0.62, b.y - r * 0.5, r * 1.24, r * 1.5, r * 0.28);
+    ctx.fill();
+    ctx.strokeStyle = '#ffce5c';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(b.x - r * 0.7, b.y - r * 0.2);
+    ctx.lineTo(b.x - r * 1.05, b.y + r * 0.55);
+    ctx.moveTo(b.x + r * 0.7, b.y - r * 0.2);
+    ctx.lineTo(b.x + r * 1.05, b.y + r * 0.55);
+    ctx.stroke();
+    ctx.fillStyle = '#b8797f';
+    ctx.beginPath();
+    ctx.arc(b.x, b.y - r * 0.7, r * 0.44, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ffce5c';
+    ctx.beginPath();
+    ctx.arc(b.x - r * 0.16, b.y - r * 0.74, r * 0.09, 0, Math.PI * 2);
+    ctx.arc(b.x + r * 0.16, b.y - r * 0.74, r * 0.09, 0, Math.PI * 2);
+    ctx.fill();
+    label('BOSS', b.x, b.y - r * 1.35, '#ffce5c', 10, 'center', '800');
+  }
+
   function drawShells() {
     var ctx = S.ctx;
     for (var i = 0; i < S.shells.length; i++) {
       var b = S.shells[i];
+      if (b.chainFx != null) {
+        ctx.strokeStyle = 'rgba(185,140,255,0.7)';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, 16 - b.chainFx * 40, 0, Math.PI * 2);
+        ctx.stroke();
+        continue;
+      }
       ctx.fillStyle = '#ffd166';
       ctx.beginPath();
       ctx.arc(b.x, b.y, 3.4, 0, Math.PI * 2);
@@ -679,8 +991,15 @@
     for (var i = n; i >= 1; i--) {
       drawSoldier(x + (i % 2 ? -14 : 14) * Math.ceil(i / 2), y + 8 + i * 3, 0.78, '#3a7f9e');
     }
-    drawSoldier(x, y, 1, '#2e6f8c');
-    /* 准星 */
+    drawSoldier(x, y, 1, S.vehT > 0 ? '#8a6b2f' : '#2e6f8c');
+    /* 机枪车：临时加护盾圈 */
+    if (S.vehT > 0) {
+      ctx.strokeStyle = 'rgba(255,200,90,' + (0.45 + Math.sin(S.t * 12) * 0.2) + ')';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(x, y - 4, 30, 0, Math.PI * 2);
+      ctx.stroke();
+    }
     var z = nearestAhead();
     if (z) {
       ctx.strokeStyle = 'rgba(120,240,255,0.5)';
@@ -691,7 +1010,20 @@
       ctx.moveTo(z.x + 6, z.y); ctx.lineTo(z.x + 14, z.y);
       ctx.stroke();
     }
-    if (S.invul > 0) {
+    if (S.aim) {
+      ctx.strokeStyle = 'rgba(255,209,102,0.65)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.arc(S.aim.x, S.aim.y, 13, 0, Math.PI * 2);
+      ctx.moveTo(S.aim.x - 18, S.aim.y); ctx.lineTo(S.aim.x - 7, S.aim.y);
+      ctx.moveTo(S.aim.x + 7, S.aim.y); ctx.lineTo(S.aim.x + 18, S.aim.y);
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(255,209,102,0.18)';
+      ctx.beginPath();
+      ctx.moveTo(x, y - 18); ctx.lineTo(S.aim.x, S.aim.y);
+      ctx.stroke();
+    }
+    if (S.invul > 0 && S.vehT <= 0) {
       ctx.strokeStyle = 'rgba(255,120,140,' + (0.3 + Math.sin(S.t * 20) * 0.2) + ')';
       ctx.lineWidth = 2;
       ctx.beginPath();
@@ -709,25 +1041,20 @@
     ctx.beginPath();
     ctx.ellipse(0, 12, 10, 3.6, 0, 0, Math.PI * 2);
     ctx.fill();
-    /* 腿 */
     ctx.fillStyle = '#1d2b33';
     ctx.fillRect(-6, 2, 4, 10);
     ctx.fillRect(2, 2, 4, 10);
-    /* 身 */
     ctx.fillStyle = uniform;
     rr(-8, -10, 16, 14, 4);
     ctx.fill();
-    /* 头 */
     ctx.fillStyle = '#f0c9a4';
     ctx.beginPath();
     ctx.arc(0, -14, 5, 0, Math.PI * 2);
     ctx.fill();
-    /* 头盔 */
     ctx.fillStyle = '#2a4f5f';
     ctx.beginPath();
     ctx.arc(0, -16, 6, Math.PI, Math.PI * 2);
     ctx.fill();
-    /* 炮 */
     ctx.fillStyle = '#8fd4e8';
     ctx.fillRect(4, -12, 4, 16);
     ctx.fillStyle = '#ffd166';
@@ -763,25 +1090,49 @@
 
   function drawHUD() {
     var ctx = S.ctx;
-    var scrim = ctx.createLinearGradient(0, 0, 0, 108);
-    scrim.addColorStop(0, 'rgba(6,10,20,0.96)');
-    scrim.addColorStop(1, 'rgba(6,10,20,0)');
+    var scrim = ctx.createLinearGradient(0, 0, 0, 196);
+    scrim.addColorStop(0, 'rgba(5,8,15,0.99)');
+    scrim.addColorStop(0.76, 'rgba(5,8,15,0.985)');
+    scrim.addColorStop(1, 'rgba(5,8,15,0)');
     ctx.fillStyle = scrim;
-    ctx.fillRect(0, 0, S.W, 108);
-    label('第 ' + S.stage + ' 关', 18, 30, 'rgba(200,225,245,0.8)', 12, 'left');
-    label('击杀 ' + S.kills, S.W - 18, 30, 'rgba(200,225,245,0.65)', 11, 'right');
-    label('' + S.soldiers, 18, 58, S.soldiers < 15 ? '#ff6f8c' : '#8fe9ff', 24, 'left', '800');
-    label('兵力', 20 + Math.max(24, String(S.soldiers).length * 14), 60, 'rgba(180,210,235,0.55)', 10, 'left');
-    var fireMul = (1 + S.fireBonus + S.save.up.atk * 0.15) * S.dmgMult;
-    label('火力 ×' + fireMul.toFixed(1), S.W - 18, 58, '#ffce5c', 12, 'right', '700');
+    ctx.fillRect(0, 0, S.W, 196);
 
-    var barW = S.W - 36, barX = 18, barY = 78;
+    label('第 ' + S.stage + ' 关', 18, 26, 'rgba(200,225,245,0.8)', 12, 'left');
+    label('Lv.' + S.level, S.W / 2, 26, '#ffce5c', 12);
+    label('击杀 ' + S.kills, S.W - 18, 26, 'rgba(200,225,245,0.65)', 11, 'right');
+
+    label('' + S.soldiers, 18, 54, S.soldiers < 15 ? '#ff6f8c' : '#8fe9ff', 24, 'left', '800');
+    label('兵力', 20 + Math.max(24, String(S.soldiers).length * 14), 56, 'rgba(180,210,235,0.55)', 10, 'left');
+    var fireMul = (1 + S.fireBonus + S.save.bld.gun * 0.15) * S.dmgMult;
+    label('火力 ×' + fireMul.toFixed(1), S.W - 18, 56, '#ffce5c', 12, 'right', '700');
+    if (S.combo >= 2) {
+      label('连击 ' + S.combo, S.W - 18, 80, S.combo >= 5 ? '#ff8a3d' : 'rgba(255,209,102,0.85)', 12, 'right', '800');
+    }
+
+    /* 经验条 */
+    var barW = S.W - 36, barX = 18, barY = 72;
     ctx.fillStyle = 'rgba(255,255,255,0.09)';
-    rr(barX, barY, barW, 6, 3); ctx.fill();
+    rr(barX, barY, barW, 5, 3); ctx.fill();
+    ctx.fillStyle = '#ffce5c';
+    rr(barX, barY, Math.max(3, barW * clamp(S.exp / S.expNeed, 0, 1)), 5, 3); ctx.fill();
+    /* 进度条 */
     var ratio = clamp(S.travel / S.goal, 0, 1);
+    label(Math.floor(S.travel) + ' / ' + S.goal + ' m', S.W / 2, 92, 'rgba(180,210,235,0.6)', 10);
+    ctx.fillStyle = 'rgba(255,255,255,0.09)';
+    rr(barX, 100, barW, 5, 3); ctx.fill();
     ctx.fillStyle = '#5ad2ff';
-    rr(barX, barY, Math.max(3, barW * ratio), 6, 3); ctx.fill();
-    label(Math.floor(S.travel) + ' / ' + S.goal + ' m', S.W / 2, barY + 18, 'rgba(180,210,235,0.6)', 10);
+    rr(barX, 100, Math.max(3, barW * ratio), 5, 3); ctx.fill();
+
+    /* BOSS 血条（压在 HUD 遮罩里，不与暴君本体重叠） */
+    if (S.boss) {
+      var bw = S.W - 76;
+      label('末日暴君', 38, 118, '#ff8a9c', 10, 'left', '700');
+      label(Math.max(0, Math.ceil(S.boss.hp)) + '', S.W - 38, 118, 'rgba(255,150,168,0.75)', 10, 'right');
+      ctx.fillStyle = 'rgba(0,0,0,0.6)';
+      rr(38, 128, bw, 9, 4); ctx.fill();
+      ctx.fillStyle = '#ff5d7a';
+      rr(38, 128, Math.max(3, bw * clamp(S.boss.hp / S.boss.maxHp, 0, 1)), 9, 4); ctx.fill();
+    }
   }
 
   function drawMenu() {
@@ -789,58 +1140,57 @@
     ctx.save();
     ctx.shadowColor = 'rgba(255,140,60,0.5)';
     ctx.shadowBlur = 14;
-    var g = ctx.createLinearGradient(0, S.H * 0.19, 0, S.H * 0.19 + 50);
+    var g = ctx.createLinearGradient(0, S.H * 0.17, 0, S.H * 0.17 + 50);
     g.addColorStop(0, '#ffe9c4');
     g.addColorStop(1, '#ff8a3d');
     ctx.fillStyle = g;
-    label('末日开炮', S.W / 2, S.H * 0.205, '#ffe9c4', 46, 'center', '800');
+    label('末日开炮', S.W / 2, S.H * 0.185, '#ffe9c4', 46, 'center', '800');
     ctx.restore();
 
-    label('滑动走位 · 数字门抉择 · 自动开炮', S.W / 2, S.H * 0.205 + 42, 'rgba(190,215,240,0.8)', 12);
+    label('数字门肉鸽 · 英雄桶 · 秩序塔庇护所', S.W / 2, S.H * 0.185 + 40, 'rgba(190,215,240,0.8)', 11);
 
     drawMenuDiorama();
 
-    var by = S.H * 0.555;
-    S.ui.start = { x: 24, y: by, w: S.W - 48, h: 58 };
-    drawButton(S.ui.start, '进入第 ' + Math.max(1, S.save.best) + ' 关', '最高关卡 ' + Math.max(1, S.save.best) + ' · 撞到丧尸会掉兵', '#ff9a4d', '#e0492c');
+    var by = S.H * 0.545;
+    S.ui.start = { x: 24, y: by, w: S.W - 48, h: 56 };
+    drawButton(S.ui.start, '进入第 ' + Math.max(1, S.save.best) + ' 关', '最高 ' + Math.max(1, S.save.best) + ' 关 · 带 24 + ' + S.save.bld.troop * 5 + ' 兵出发', '#ff9a4d', '#e0492c');
 
-    /* 装备面板 */
-    var py2 = S.H * 0.665, pw = S.W - 48;
-    S.ctx.fillStyle = 'rgba(255,255,255,0.045)';
-    rr(24, py2, pw, 86, 16);
-    S.ctx.fill();
+    var py2 = S.H * 0.648, pw = S.W - 48;
+    ctx.fillStyle = 'rgba(255,255,255,0.045)';
+    rr(24, py2, pw, 84, 16);
+    ctx.fill();
     var cells = [
-      ['开局兵力', '' + (24 + S.save.up.troop * 6)],
-      ['火力', 'Lv ' + S.save.up.atk],
-      ['射速', 'Lv ' + S.save.up.rate],
-      ['减伤', 'Lv ' + S.save.up.line]
+      ['开局兵力', '' + (24 + S.save.bld.troop * 5)],
+      ['火力', 'Lv ' + S.save.bld.gun],
+      ['射速', 'Lv ' + S.save.bld.load],
+      ['减伤', 'Lv ' + S.save.bld.wall]
     ];
     for (var i = 0; i < 4; i++) {
       var cx2 = 24 + pw * (i + 0.5) / 4;
       label(cells[i][0], cx2, py2 + 26, 'rgba(180,210,235,0.55)', 10);
-      label(cells[i][1], cx2, py2 + 56, '#8fe9ff', 17, 'center', '800');
+      label(cells[i][1], cx2, py2 + 54, '#8fe9ff', 16, 'center', '800');
       if (i < 3) {
-        S.ctx.fillStyle = 'rgba(255,255,255,0.06)';
-        S.ctx.fillRect(24 + pw * (i + 1) / 4 - 0.5, py2 + 18, 1, 50);
+        ctx.fillStyle = 'rgba(255,255,255,0.06)';
+        ctx.fillRect(24 + pw * (i + 1) / 4 - 0.5, py2 + 18, 1, 48);
       }
     }
 
-    var lines = ['人物自动开炮，你只管左右滑动走位', '绿色数字门加兵，红色减兵，倍数门翻倍', '推进 900 米通关，进度 1/3、2/3 各三选一'];
+    var lines = ['左右滑动挑数字门，撞到丧尸会掉兵', '打碎英雄技能桶领加成，长按上方可拖动瞄准', '击杀攒经验升级三选一；终点有末日暴君要清掉'];
     for (i = 0; i < lines.length; i++) {
-      label(lines[i], S.W / 2, py2 + 116 + i * 19, 'rgba(190,215,240,0.55)', 10.5);
+      label(lines[i], S.W / 2, py2 + 110 + i * 18, 'rgba(190,215,240,0.55)', 10);
     }
 
     S.ui.base = { x: 24, y: S.H - 92, w: S.W - 48, h: 44 };
-    drawButton(S.ui.base, '庇护所升级（零件 ' + S.save.parts + '）', null, '#2b8fd6', '#1c5f92', 14);
+    drawButton(S.ui.base, '秩序塔庇护所 · 希望值 ' + S.save.hope + '%', null, '#2b8fd6', '#1c5f92', 13);
   }
 
   function drawMenuDiorama() {
     var ctx = S.ctx;
-    var y = S.H * 0.385;
-    var cw = S.W * 0.40, hh = 50;
+    var y = S.H * 0.35;
+    var cw = S.W * 0.38, hh = 48;
     var gates = [
       { x: S.W * 0.255, t: '+8', c: '#7cffb2' },
-      { x: S.W * 0.745, t: '+16', c: '#7cffb2' }
+      { x: S.W * 0.745, t: '×1.6', c: '#5ad2ff' }
     ];
     for (var i = 0; i < gates.length; i++) {
       var g = gates[i];
@@ -854,13 +1204,25 @@
       ctx.stroke();
       ctx.globalAlpha = 1;
       label(g.t, g.x, y - 6, g.c, 21, 'center', '800');
-      label('兵力', g.x, y + 16, 'rgba(230,240,255,0.5)', 9);
+      label(g.t === '×1.6' ? '倍增' : '兵力', g.x, y + 16, 'rgba(230,240,255,0.5)', 9);
     }
 
-    /* 三个丧尸剪影 */
+    /* 英雄桶 */
+    ctx.fillStyle = '#402f22';
+    rr(S.W * 0.5 - 13, y - hh / 2 - 40, 26, 26, 4);
+    ctx.fill();
+    ctx.strokeStyle = '#ff7a59';
+    ctx.lineWidth = 1.6;
+    rr(S.W * 0.5 - 13, y - hh / 2 - 40, 26, 26, 4);
+    ctx.stroke();
+    ctx.fillStyle = '#ff7a59';
+    ctx.beginPath();
+    ctx.arc(S.W * 0.5, y - hh / 2 - 29, 6, 0, Math.PI * 2);
+    ctx.fill();
+
     for (i = 0; i < 3; i++) {
-      var zx = S.W * 0.18 + i * S.W * 0.30;
-      var zy = y - 52 - (i % 2) * 8;
+      var zx = S.W * 0.15 + i * S.W * 0.31;
+      var zy = y - 46 - (i % 2) * 8;
       ctx.fillStyle = '#2c4a30';
       rr(zx - 7, zy - 8, 14, 18, 5);
       ctx.fill();
@@ -875,12 +1237,11 @@
       ctx.fill();
     }
 
-    /* 炮弹 + 我方 */
     ctx.fillStyle = '#ffd166';
     ctx.beginPath();
-    ctx.arc(S.W / 2, y + 44, 3.4, 0, Math.PI * 2);
+    ctx.arc(S.W / 2, y + 42, 3.4, 0, Math.PI * 2);
     ctx.fill();
-    drawSoldier(S.W / 2, y + 86, 0.95, '#2e6f8c');
+    drawSoldier(S.W / 2, y + 82, 0.95, '#2e6f8c');
   }
 
   function drawButton(rect, text, sub, c1, c2, size) {
@@ -891,61 +1252,115 @@
     rr(rect.x, rect.y, rect.w, rect.h, rect.h / 2);
     ctx.fill();
     label(text, rect.x + rect.w / 2, rect.y + (sub ? rect.h / 2 - 8 : rect.h / 2), '#fff', size || 18, 'center', '800');
-    if (sub) label(sub, rect.x + rect.w / 2, rect.y + rect.h / 2 + 12, 'rgba(255,255,255,0.82)', 10);
+    if (sub) label(sub, rect.x + rect.w / 2, rect.y + rect.h / 2 + 11, 'rgba(255,255,255,0.82)', 10);
   }
 
+  /* ---------------- 庇护所 ---------------- */
   function drawBase() {
     var ctx = S.ctx;
     ctx.fillStyle = '#0a111c';
     ctx.fillRect(0, 0, S.W, S.H);
-    label('庇护所', S.W / 2, 62, '#ffe9c4', 26, 'center', '800');
-    label('零件 ' + S.save.parts + ' · 第 ' + Math.max(1, S.save.best) + ' 关', S.W / 2, 92, 'rgba(180,210,235,0.7)', 12);
+    label('庇护所', S.W / 2, 40, '#ffe9c4', 24, 'center', '800');
 
+    /* 希望值 */
+    var hw = S.W - 40;
+    label('希望值', 20, 66, 'rgba(190,215,240,0.7)', 10, 'left');
+    label(S.save.hope + '%  ·  资源产出 ×' + hopeMul().toFixed(2), S.W - 20, 66, 'rgba(255,209,102,0.8)', 10, 'right');
+    ctx.fillStyle = 'rgba(255,255,255,0.08)';
+    rr(20, 74, hw, 7, 3); ctx.fill();
+    ctx.fillStyle = S.save.hope >= 60 ? '#7cffb2' : '#ff6f8c';
+    rr(20, 74, Math.max(3, hw * S.save.hope / 100), 7, 3); ctx.fill();
+
+    /* 四种资源 */
+    var keys = ['food', 'wood', 'iron', 'power'];
+    for (var i = 0; i < 4; i++) {
+      var cx = 20 + (hw) * (i + 0.5) / 4;
+      ctx.fillStyle = 'rgba(255,255,255,0.05)';
+      rr(cx - 40, 92, 80, 42, 10);
+      ctx.fill();
+      label(RES_NAME[keys[i]], cx, 105, 'rgba(180,210,235,0.6)', 9);
+      label('' + S.save.res[keys[i]], cx, 122, '#eaf4ff', 14, 'center', '800');
+    }
+
+    /* 秩序塔卡片 */
     S.ui.rows = [];
-    var top = 128;
-    for (var i = 0; i < UP.length; i++) {
-      var u = UP[i];
-      var lv = S.save.up[u.id];
-      var cost = u.base + lv * 2;
-      var ry = top + i * 92;
-      var rect = { x: 20, y: ry, w: S.W - 40, h: 80 };
-      var afford = S.save.parts >= cost;
+    var towerRect = { x: 20, y: 146, w: S.W - 40, h: 74 };
+    var tc = towerCost();
+    var canT = true;
+    keys.forEach(function (k) { if (S.save.res[k] < tc[k]) canT = false; });
+    ctx.fillStyle = canT ? 'rgba(255,209,102,0.12)' : 'rgba(255,255,255,0.04)';
+    rr(towerRect.x, towerRect.y, towerRect.w, towerRect.h, 14);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,209,102,0.35)';
+    ctx.lineWidth = 1.2;
+    rr(towerRect.x, towerRect.y, towerRect.w, towerRect.h, 14);
+    ctx.stroke();
+    label('秩序塔  Lv ' + S.save.tower, towerRect.x + 16, towerRect.y + 26, '#ffe9c4', 15, 'left', '800');
+    label('建筑等级上限 ' + (S.save.tower + 1) + ' · 升塔解锁更强产出', towerRect.x + 16, towerRect.y + 50, 'rgba(190,215,240,0.6)', 10, 'left');
+    label(canT ? '可升级' : '资源不足', towerRect.x + towerRect.w - 16, towerRect.y + 26, canT ? '#7cffb2' : 'rgba(255,160,170,0.7)', 11, 'right', '700');
+    var tcostStr = tc.food + '/' + tc.wood + '/' + tc.iron + '/' + tc.power;
+    label('罐头/木材/铸铁/电力 ' + tcostStr, towerRect.x + towerRect.w - 16, towerRect.y + 50, 'rgba(255,209,102,0.7)', 9, 'right');
+    S.ui.rows.push({ kind: 'tower', rect: towerRect, cost: tc, ok: canT });
+
+    for (i = 0; i < BLD.length; i++) {
+      var b = BLD[i];
+      var lv = S.save.bld[b.id];
+      var cost = costOf(b.id);
+      var ry = 234 + i * 88;
+      var rect = { x: 20, y: ry, w: S.W - 40, h: 76 };
+      var maxed = lv >= capOf(b.id);
+      var afford = !maxed && S.save.res[cost.res] >= cost.n;
       ctx.fillStyle = afford ? 'rgba(255,255,255,0.07)' : 'rgba(255,255,255,0.035)';
       rr(rect.x, rect.y, rect.w, rect.h, 14);
       ctx.fill();
-      label(u.name + '  Lv ' + lv, rect.x + 16, ry + 24, '#eaf4ff', 14, 'left', '700');
-      label(u.desc, rect.x + 16, ry + 50, 'rgba(190,215,240,0.6)', 11, 'left');
-      var bx = rect.x + rect.w - 74;
-      ctx.fillStyle = afford ? '#2e9e6a' : 'rgba(255,255,255,0.12)';
-      rr(bx, ry + 22, 62, 34, 17);
+      label(b.name + '  Lv ' + lv, rect.x + 16, ry + 24, '#eaf4ff', 14, 'left', '700');
+      label(b.desc, rect.x + 16, ry + 48, 'rgba(190,215,240,0.6)', 10.5, 'left');
+      var bx = rect.x + rect.w - 84;
+      ctx.fillStyle = maxed ? 'rgba(255,255,255,0.1)' : (afford ? '#2e9e6a' : 'rgba(255,255,255,0.12)');
+      rr(bx, ry + 20, 72, 34, 17);
       ctx.fill();
-      label(cost + ' 零件', bx + 31, ry + 39, afford ? '#fff' : 'rgba(255,255,255,0.45)', 11, 'center', '700');
-      S.ui.rows.push({ id: u.id, cost: cost, rect: rect });
+      label(maxed ? '需升塔' : (cost.n + ' ' + RES_NAME[cost.res]), bx + 36, ry + 37,
+        afford ? '#fff' : 'rgba(255,255,255,0.5)', 10, 'center', '700');
+      S.ui.rows.push({ kind: 'bld', id: b.id, rect: rect, cost: cost, ok: afford });
     }
 
-    S.ui.go = { x: 20, y: S.H - 96, w: S.W - 40, h: 50 };
-    drawButton(S.ui.go, '进入第 ' + Math.max(1, S.save.best) + ' 关', null, '#ff9a4d', '#e0492c');
-    label('零件靠通关获得，关卡越高给得越多', S.W / 2, S.H * 0.70, 'rgba(190,215,240,0.5)', 11);
-    S.ui.back = { x: 20, y: S.H - 40, w: S.W - 40, h: 30 };
-    label('返回主页', S.W / 2, S.H - 24, 'rgba(180,210,235,0.55)', 11);
+    /* 说明卡 */
+    var hy = 586;
+    ctx.fillStyle = 'rgba(255,255,255,0.035)';
+    rr(20, hy, S.W - 40, 92, 14);
+    ctx.fill();
+    label('资源怎么来', 36, hy + 22, '#ffe9c4', 11, 'left', '800');
+    var tips = [
+      '通关一次给四类资源，关卡越高给得越多',
+      '希望值越高，同一关的资源产出越高；战败会掉 6%',
+      '秩序塔升级后，四座建筑才能继续往上加'
+    ];
+    for (var t = 0; t < tips.length; t++) {
+      label(tips[t], 36, hy + 44 + t * 16, 'rgba(190,215,240,0.6)', 9.5, 'left');
+    }
+
+    S.ui.go = { x: 20, y: S.H - 88, w: S.W - 40, h: 48 };
+    drawButton(S.ui.go, '进入第 ' + Math.max(1, S.save.best) + ' 关', null, '#ff9a4d', '#e0492c', 16);
+    S.ui.back = { x: 20, y: S.H - 34, w: S.W - 40, h: 26 };
+    label('返回主页', S.W / 2, S.H - 22, 'rgba(180,210,235,0.55)', 11);
   }
 
   function drawCards() {
     var ctx = S.ctx;
-    ctx.fillStyle = 'rgba(4,7,14,0.965)';
+    ctx.fillStyle = 'rgba(4,7,14,0.97)';
     ctx.fillRect(0, 0, S.W, S.H);
-    label('升级补给', S.W / 2, S.H * 0.22, '#ffd166', 22, 'center', '800');
-    label('选一个，推进继续', S.W / 2, S.H * 0.22 + 30, 'rgba(190,215,240,0.7)', 11);
+    label('Lv.' + S.level + '  升级补给', S.W / 2, S.H * 0.20, '#ffd166', 22, 'center', '800');
+    label('击杀攒经验，选一个继续', S.W / 2, S.H * 0.20 + 28, 'rgba(190,215,240,0.7)', 11);
     S.ui.cards = [];
     for (var i = 0; i < S.cards.length; i++) {
       var c = S.cards[i];
-      var rect = { x: 26, y: S.H * 0.32 + i * 118, w: S.W - 52, h: 100 };
-      ctx.fillStyle = 'rgba(16,24,38,0.98)';
+      var rect = { x: 24, y: S.H * 0.29 + i * 112, w: S.W - 48, h: 96 };
+      ctx.fillStyle = 'rgba(16,24,38,0.99)';
       rr(rect.x, rect.y, rect.w, rect.h, 16);
       ctx.fill();
       var g = ctx.createLinearGradient(rect.x, rect.y, rect.x + rect.w, rect.y + rect.h);
-      g.addColorStop(0, 'rgba(90,210,255,0.16)');
-      g.addColorStop(1, 'rgba(255,160,80,0.16)');
+      g.addColorStop(0, 'rgba(90,210,255,0.18)');
+      g.addColorStop(1, 'rgba(255,160,80,0.18)');
       ctx.fillStyle = g;
       rr(rect.x, rect.y, rect.w, rect.h, 16);
       ctx.fill();
@@ -961,42 +1376,66 @@
 
   function drawWin() {
     var ctx = S.ctx;
-    ctx.fillStyle = 'rgba(4,7,14,0.965)';
+    ctx.fillStyle = 'rgba(4,7,14,0.97)';
     ctx.fillRect(0, 0, S.W, S.H);
     ctx.save();
     ctx.shadowColor = 'rgba(120,255,180,0.4)';
     ctx.shadowBlur = 10;
-    label('关卡通过', S.W / 2, S.H * 0.26, '#7cffb2', 30, 'center', '800');
+    label('关卡通过', S.W / 2, S.H * 0.25, '#7cffb2', 30, 'center', '800');
     ctx.restore();
-    label('第 ' + S.stage + ' 关 · 推进 ' + S.goal + ' m', S.W / 2, S.H * 0.26 + 34, 'rgba(200,230,250,0.75)', 12);
-    label('击杀 ' + S.kills, S.W / 2, S.H * 0.38, '#eaf4ff', 20, 'center', '700');
-    label('获得零件 +' + S.earned, S.W / 2, S.H * 0.44, '#ffd166', 16, 'center', '700');
-    if (S.newBest) label('★ 新纪录 ★', S.W / 2, S.H * 0.44 + 30, 'rgba(255,209,102,0.9)', 12);
+    label('第 ' + S.stage + ' 关 · 击杀 ' + S.kills + ' · Lv.' + S.level,
+      S.W / 2, S.H * 0.25 + 34, 'rgba(200,230,250,0.75)', 11);
 
-    S.ui.go = { x: 26, y: S.H * 0.58, w: S.W - 52, h: 54 };
+    var keys = ['food', 'wood', 'iron', 'power'];
+    for (var i = 0; i < 4; i++) {
+      var cx = S.W / 2 - ((4 - 1) / 2 - i) * 84;
+      label(RES_NAME[keys[i]] + ' +' + (S.earned ? S.earned[keys[i]] : 0), cx, S.H * 0.37, '#ffd166', 13, 'center', '700');
+    }
+    label('希望值 +8', S.W / 2, S.H * 0.42, 'rgba(124,255,178,0.85)', 12);
+    if (S.newBest) label('★ 新纪录 ★', S.W / 2, S.H * 0.455, 'rgba(255,209,102,0.9)', 12);
+
+    S.ui.go = { x: 26, y: S.H * 0.56, w: S.W - 52, h: 54 };
     drawButton(S.ui.go, '去庇护所升级', null, '#ffd166', '#e8a11c');
-    S.ui.next = { x: 26, y: S.H * 0.58 + 70, w: S.W - 52, h: 44 };
+    S.ui.next = { x: 26, y: S.H * 0.56 + 68, w: S.W - 52, h: 42 };
     drawButton(S.ui.next, '直接下一关', null, '#2b8fd6', '#1c5f92', 14);
   }
 
   function drawLose() {
     var ctx = S.ctx;
-    ctx.fillStyle = 'rgba(4,7,14,0.965)';
+    ctx.fillStyle = 'rgba(4,7,14,0.97)';
     ctx.fillRect(0, 0, S.W, S.H);
-    label('全军覆没', S.W / 2, S.H * 0.26, '#ff6f8c', 30, 'center', '800');
-    label('推进 ' + Math.floor(S.travel) + ' / ' + S.goal + ' m', S.W / 2, S.H * 0.26 + 34, 'rgba(200,225,245,0.75)', 12);
-    label('击杀 ' + S.kills, S.W / 2, S.H * 0.38, '#eaf4ff', 20, 'center', '700');
-    label('下次挑门别硬闯红门', S.W / 2, S.H * 0.44, 'rgba(190,215,240,0.6)', 12);
+    label('全军覆没', S.W / 2, S.H * 0.25, '#ff6f8c', 30, 'center', '800');
+    label('推进 ' + Math.floor(S.travel) + ' / ' + S.goal + ' m · 击杀 ' + S.kills,
+      S.W / 2, S.H * 0.25 + 34, 'rgba(200,225,245,0.75)', 11);
+    label('希望值 -6，产出会变慢', S.W / 2, S.H * 0.36, 'rgba(255,160,175,0.8)', 12);
+    label('下局别硬闯红门，先凑兵力再拿加成', S.W / 2, S.H * 0.41, 'rgba(190,215,240,0.6)', 11);
 
-    S.ui.retry = { x: 26, y: S.H * 0.58, w: S.W - 52, h: 54 };
+    S.ui.retry = { x: 26, y: S.H * 0.56, w: S.W - 52, h: 54 };
     drawButton(S.ui.retry, '再来一次', null, '#ff8a3d', '#ff4d5c');
-    S.ui.go = { x: 26, y: S.H * 0.58 + 70, w: S.W - 52, h: 44 };
+    S.ui.go = { x: 26, y: S.H * 0.56 + 68, w: S.W - 52, h: 42 };
     drawButton(S.ui.go, '回庇护所升级', null, '#2b8fd6', '#1c5f92', 14);
   }
 
   /* ---------------- 输入 ---------------- */
   function inRect(r, x, y) {
     return r && x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+  }
+
+  function buy(kind, id) {
+    if (kind === 'tower') {
+      var tc = towerCost(), ok = true, k;
+      for (k in tc) if (S.save.res[k] < tc[k]) ok = false;
+      if (!ok) return;
+      for (k in tc) S.save.res[k] -= tc[k];
+      S.save.tower += 1;
+    } else {
+      var cost = costOf(id);
+      if (S.save.bld[id] >= capOf(id) || S.save.res[cost.res] < cost.n) return;
+      S.save.res[cost.res] -= cost.n;
+      S.save.bld[id] += 1;
+    }
+    persist();
+    beep(680, 0.1, 0.06, 'triangle');
   }
 
   function pointer(type, x, y) {
@@ -1011,16 +1450,10 @@
       if (type === 'down') {
         for (var i = 0; i < (S.ui.rows || []).length; i++) {
           var row = S.ui.rows[i];
-          if (inRect(row.rect, x, y) && S.save.parts >= row.cost) {
-            S.save.parts -= row.cost;
-            S.save.up[row.id] += 1;
-            persist();
-            beep(680, 0.1, 0.06, 'triangle');
-            break;
-          }
+          if (inRect(row.rect, x, y) && row.ok) buy(row.kind, row.id);
         }
         if (inRect(S.ui.go, x, y)) startRun(Math.max(1, S.save.best));
-        else if (y > S.H - 44) S.mode = 'menu';
+        else if (inRect(S.ui.back, x, y)) S.mode = 'menu';
       }
       return;
     }
@@ -1046,9 +1479,15 @@
       }
       return;
     }
-    /* play */
-    if (type === 'down' || type === 'move') {
+    /* play：左右走位 + 长按拖动瞄准 */
+    if (type === 'down') {
       S.targetX = clamp(x, 26, S.W - 26);
+      S.aim = null;
+    } else if (type === 'move') {
+      S.targetX = clamp(x, 26, S.W - 26);
+      if (y < S.py - 120) S.aim = { x: x, y: y };
+    } else if (type === 'up') {
+      S.aim = null;
     }
   }
 
@@ -1068,16 +1507,8 @@
     S.canvas = canvas;
     S.ctx = canvas.getContext('2d');
     S.opts = opts || {};
-    var saved = loadSave();
-    if (saved && saved.up) {
-      S.save.parts = saved.parts || 0;
-      S.save.best = saved.best || 1;
-      S.save.up.atk = saved.up.atk || 0;
-      S.save.up.rate = saved.up.rate || 0;
-      S.save.up.troop = saved.up.troop || 0;
-      S.save.up.line = saved.up.line || 0;
-    }
-    resize(opts && opts.cssW || 375, opts && opts.cssH || 812, opts && opts.dpr || 1);
+    S.save = normalize(loadSave());
+    resize((opts && opts.cssW) || 375, (opts && opts.cssH) || 812, (opts && opts.dpr) || 1);
   }
 
   FIRE.start = start;
@@ -1089,31 +1520,29 @@
   FIRE.debug = function () {
     return {
       mode: S.mode, stage: S.stage, soldiers: S.soldiers, travel: Math.floor(S.travel),
-      goal: S.goal, kills: S.kills, zombies: S.zombies.length, shells: S.shells.length,
-      gates: S.gates.length, parts: S.save.parts, best: S.save.best
+      goal: S.goal, kills: S.kills, level: S.level, exp: Math.floor(S.exp),
+      zombies: S.zombies.length, shells: S.shells.length, gates: S.gates.length,
+      barrels: S.barrels.length, boss: S.boss ? Math.floor(S.boss.hp) : 0,
+      bossSpawned: S.bossSpawned, bossY: S.boss ? Math.floor(S.boss.y) : -1,
+      tower: S.save.tower, res: S.save.res, hope: S.save.hope, best: S.save.best
     };
   };
   FIRE.setAuto = function (v) { S.auto = !!v; S.autoT = 0.1; };
   FIRE.debugForce = function (mode) {
     if (mode === 'win') {
-      S.milestone = 2; S.waves = 2;
-      S.travel = S.goal; S.soldiers = Math.max(20, S.soldiers);
+      S.bossSpawned = true; S.boss = null; S.travel = S.goal;
+      S.soldiers = Math.max(20, S.soldiers);
       if (S.mode === 'play') endRun(true);
     }
     if (mode === 'lose') {
       S.soldiers = 0;
       if (S.mode === 'play') endRun(false);
     }
-    if (mode === 'cards') { S.milestone = 0; openCards(); }
+    if (mode === 'cards') { if (S.mode === 'play') { S.level++; openCards(); } }
     if (mode === 'base') { S.mode = 'base'; }
   };
 
 })(typeof globalThis !== 'undefined' ? globalThis : this);
-
-
-
-
-
 
 
 
